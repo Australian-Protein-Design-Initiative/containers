@@ -1,0 +1,23 @@
+# Version control
+.git/
+.gitignore
+
+# Sensitive files
+.env
+.env.*
+*.pem
+*.key
+credentials.json
+
+# IDE/Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Build artifacts
+__pycache__/
+*.pyc
+.venv/
+venv/

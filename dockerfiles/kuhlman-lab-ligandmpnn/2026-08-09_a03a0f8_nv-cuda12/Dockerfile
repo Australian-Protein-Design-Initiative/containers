@@ -8,8 +8,8 @@
 # NVIDIA container runtime).
 #
 # Build like:
-#   just build kuhlman-lab-proteinmpnn/2026-08-09_a03a0f8_nv-cuda12 --variant weights
-#   just build kuhlman-lab-proteinmpnn/2026-08-09_a03a0f8_nv-cuda12 --variant no-weights
+#   just build kuhlman-lab-ligandmpnn/2026-08-09_a03a0f8_nv-cuda12 --variant weights
+#   just build kuhlman-lab-ligandmpnn/2026-08-09_a03a0f8_nv-cuda12 --variant no-weights
 
 FROM python:3.11
 
@@ -114,7 +114,7 @@ RUN if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
     fi
 
 RUN cat > /README.md <<'EOF'
-# kuhlman-lab-proteinmpnn (LigandMPNN, Kuhlman Lab fork)
+# kuhlman-lab-ligandmpnn (LigandMPNN, Kuhlman Lab fork)
 
 Source: https://github.com/Kuhlman-Lab/ligandmpnn @ a03a0f8 (2026-08-09)
 
@@ -154,7 +154,7 @@ mount weights over `/weights` at run time.
 ## Example
 
     docker run --rm --gpus all -v $(pwd):/work -w /work \
-      ghcr.io/australian-protein-design-initiative/containers/kuhlman-lab-proteinmpnn:2026-08-09_a03a0f8_nv-cuda12_weights \
+      ghcr.io/australian-protein-design-initiative/containers/kuhlman-lab-ligandmpnn:2026-08-09_a03a0f8_nv-cuda12_weights \
       run.py --pdb_path input.pdb --out_folder /work/out --model_type ligand_mpnn
 EOF
 

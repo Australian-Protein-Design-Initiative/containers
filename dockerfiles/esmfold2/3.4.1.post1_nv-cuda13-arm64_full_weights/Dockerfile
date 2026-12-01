@@ -96,16 +96,17 @@ ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0;10.0;12.0;12.1+PTX" \
     MAX_JOBS=8
 
 RUN --mount=type=cache,target=/root/.cache/pip \
-    --mount=type=cache,target=/root/.cache/uv \
-    . "$HOME/.local/bin/env" \
-    && uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130 \
-    && uv pip install ".[fused,cueq13]" hf_transfer huggingface_hub ninja packaging wheel psutil \
-    && mkdir -p /tmp/flash-attn-src \
-    && curl -fsSL -o /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz \
-         https://files.pythonhosted.org/packages/11/34/9bf60e736ed7bbe15055ac2dab48ec67d9dbd088d2b4ae318fd77190ab4e/flash_attn-2.7.4.post1.tar.gz \
-    && echo "f03485c9a49a4d68d0733acdcad80ab0e72afa025a777fdc2966ceccf9d51765  /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz" | sha256sum -c - \
-    && tar -xzf /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz -C /tmp/flash-attn-src \
-    && python - <<'PY'
+    --mount=type=cache,target=/root/.cache/uv <<'EOF'
+set -eu
+. "$HOME/.local/bin/env"
+uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130
+uv pip install ".[fused,cueq13]" hf_transfer huggingface_hub ninja packaging wheel psutil
+mkdir -p /tmp/flash-attn-src
+curl -fsSL -o /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz \
+     https://files.pythonhosted.org/packages/11/34/9bf60e736ed7bbe15055ac2dab48ec67d9dbd088d2b4ae318fd77190ab4e/flash_attn-2.7.4.post1.tar.gz
+echo "f03485c9a49a4d68d0733acdcad80ab0e72afa025a777fdc2966ceccf9d51765  /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz" | sha256sum -c -
+tar -xzf /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz -C /tmp/flash-attn-src
+python - <<'PY'
 from pathlib import Path
 
 setup_py = Path("/tmp/flash-attn-src/flash_attn-2.7.4.post1/setup.py")
@@ -122,8 +123,9 @@ if needle not in text:
 if "compute_121" not in text:
     setup_py.write_text(text.replace(needle, insert, 1))
 PY
-    && uv pip install --no-build-isolation /tmp/flash-attn-src/flash_attn-2.7.4.post1 \
-    && rm -rf /tmp/flash-attn-src
+uv pip install --no-build-isolation /tmp/flash-attn-src/flash_attn-2.7.4.post1
+rm -rf /tmp/flash-attn-src
+EOF
 
 RUN mkdir -p /weights/esmfold2 /weights/huggingface \
     && ln -sfn /weights /models

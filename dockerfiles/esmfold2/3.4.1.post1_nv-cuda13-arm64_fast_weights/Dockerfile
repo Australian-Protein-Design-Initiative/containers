@@ -6,9 +6,9 @@
 #   just build esmfold2/3.4.1.post1_nv-cuda13-arm64_fast_weights --variant no-weights
 #
 # ESM 3.4.1.post1 with CUDA 13 / PyTorch 2.11 cu130, for arm64 / aarch64 (e.g. DGX Spark GB10, sm_121).
-# arm64 counterpart of ../3.4.1.post1_nv-cuda13_fast_weights. Differences: the prebuilt flash_attn wheel is
-# x86_64-only so it is omitted (esm falls back to PyTorch SDPA attention), and esm's
-# cuequivariance deps are x86_64-gated so the cueq13 extra is requested explicitly.
+# arm64 counterpart of ../3.4.1.post1_nv-cuda13_fast_weights. FlashAttention is built from source
+# (sm_80/90/100/120 plus sm_121 for GB10). esm's cuequivariance deps are x86_64-gated, so the
+# cueq13 extra is requested explicitly.
 # Bakes in biohub/ESMFold2-Fast (single-sequence, self-contained checkpoint).
 # Sibling image: esmfold2:3.4.1.post1_nv-cuda13_full_weights
 # Also fetches ccd.pkl from biohub/ESMFold2 (~0.4 GB; not shipped with Fast).
@@ -88,11 +88,43 @@ WORKDIR /app
 RUN git clone --depth 1 --branch "${GIT_REF}" "${GIT_REPO}" .
 
 # PyTorch 2.11 CUDA 13 wheels (required by esm 3.4.1), then esm[fused,cueq13].
+# No aarch64 flash_attn wheel. Build 2.7.4.post1 from source, including sm_121
+# (GB10). That release's setup.py stops at sm_120, so the gencode is patched in.
+# FORCE_BUILD stops setup.py downloading a prebuilt sm_80/sm_90 wheel.
+ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0;10.0;12.0;12.1+PTX" \
+    FLASH_ATTN_CUDA_ARCHS="80;86;90;100;120;121" \
+    FLASH_ATTENTION_FORCE_BUILD=TRUE \
+    MAX_JOBS=8
+
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/uv \
     . "$HOME/.local/bin/env" \
     && uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130 \
-    && uv pip install ".[fused,cueq13]" hf_transfer huggingface_hub
+    && uv pip install ".[fused,cueq13]" hf_transfer huggingface_hub ninja packaging wheel psutil \
+    && mkdir -p /tmp/flash-attn-src \
+    && curl -fsSL -o /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz \
+         https://files.pythonhosted.org/packages/11/34/9bf60e736ed7bbe15055ac2dab48ec67d9dbd088d2b4ae318fd77190ab4e/flash_attn-2.7.4.post1.tar.gz \
+    && echo "f03485c9a49a4d68d0733acdcad80ab0e72afa025a777fdc2966ceccf9d51765  /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/flash-attn-src/flash_attn-2.7.4.post1.tar.gz -C /tmp/flash-attn-src \
+    && python - <<'PY'
+from pathlib import Path
+
+setup_py = Path("/tmp/flash-attn-src/flash_attn-2.7.4.post1/setup.py")
+text = setup_py.read_text()
+needle = 'cc_flag.append("arch=compute_120,code=sm_120")\n'
+insert = (
+    needle
+    + '        if bare_metal_version >= Version("12.9") and "121" in cuda_archs():\n'
+    + '            cc_flag.append("-gencode")\n'
+    + '            cc_flag.append("arch=compute_121f,code=sm_121")\n'
+)
+if needle not in text:
+    raise SystemExit(f"flash-attn setup.py arch block not found in {setup_py}")
+if "compute_121" not in text:
+    setup_py.write_text(text.replace(needle, insert, 1))
+PY
+    && uv pip install --no-build-isolation /tmp/flash-attn-src/flash_attn-2.7.4.post1 \
+    && rm -rf /tmp/flash-attn-src
 
 RUN mkdir -p /weights/esmfold2 /weights/huggingface \
     && ln -sfn /weights /models
@@ -283,13 +315,13 @@ from [Biohub/esm](https://github.com/Biohub/esm) 3.4.1.post1.
 - Weights: `biohub/ESMFold2-Fast` (~25 GB self-contained, single-sequence) under `HF_HOME=/weights/huggingface`
 - CCD pickle (from biohub/ESMFold2): `ESMCFOLD_CCD_PATH=/weights/esmfold2/ccd.pkl`
 - Base image: nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04
-- PyTorch 2.11 (cu130) + cuequivariance-ops-torch-cu13 + fused Triton kernels (no FlashAttention on arm64; PyTorch SDPA fallback)
+- PyTorch 2.11 (cu130) + cuequivariance-ops-torch-cu13 + fused Triton kernels + FlashAttention 2.7.4 (source build: sm_80, sm_90, sm_100, sm_120, sm_121)
 - Full / MSA-capable variant: `esmfold2:3.4.1.post1_nv-cuda13_full_weights`
 - Runtime: `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` (baked weights; no Hub access required)
 
 ## GPU
 
-NVIDIA GPU with CUDA 13 driver (580+) and plenty of VRAM (typically 40–80 GB).
+NVIDIA arm64 GPU with CUDA 13 driver (580+) and plenty of VRAM (typically 40–80 GB). FlashAttention is compiled for sm_80, sm_90, sm_100, sm_120, and sm_121 (GB10 / DGX Spark).
 
 ```bash
 docker run --gpus all --rm \

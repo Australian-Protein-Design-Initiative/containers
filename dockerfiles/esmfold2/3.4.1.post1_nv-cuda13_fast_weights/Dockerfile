@@ -85,13 +85,21 @@ WORKDIR /app
 RUN git clone --depth 1 --branch "${GIT_REF}" "${GIT_REPO}" .
 
 # PyTorch 2.11 CUDA 13 wheels (required by esm 3.4.1), then esm[fused].
+# EvolutionaryScale's sm80-90 flash_attn wheel has no sm_120 SASS or PTX, so it
+# crashes on Blackwell. Build 2.7.4.post1 from source for sm_80/90/100/120.
+# FORCE_BUILD stops setup.py downloading a prebuilt sm_80/sm_90 wheel.
+# 2.7.4.post1 ignores the 86 token (no separate sm_86 gencode).
+ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0;10.0;12.0+PTX" \
+    FLASH_ATTN_CUDA_ARCHS="80;86;90;100;120" \
+    FLASH_ATTENTION_FORCE_BUILD=TRUE \
+    MAX_JOBS=8
+
 RUN --mount=type=cache,target=/root/.cache/pip \
     --mount=type=cache,target=/root/.cache/uv \
     . "$HOME/.local/bin/env" \
     && uv pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu130 \
-    && uv pip install ".[fused]" hf_transfer huggingface_hub \
-    && uv pip install \
-         "https://github.com/evolutionaryscale/wheels/releases/download/py312-pt211-cu13-sm80-90/flash_attn-2.7.4.post1-cp312-cp312-linux_x86_64.whl"
+    && uv pip install ".[fused]" hf_transfer huggingface_hub ninja packaging wheel psutil \
+    && uv pip install --no-build-isolation --no-binary flash-attn "flash-attn==2.7.4.post1"
 
 RUN mkdir -p /weights/esmfold2 /weights/huggingface \
     && ln -sfn /weights /models
@@ -282,13 +290,13 @@ from [Biohub/esm](https://github.com/Biohub/esm) 3.4.1.post1.
 - Weights: `biohub/ESMFold2-Fast` (~25 GB self-contained, single-sequence) under `HF_HOME=/weights/huggingface`
 - CCD pickle (from biohub/ESMFold2): `ESMCFOLD_CCD_PATH=/weights/esmfold2/ccd.pkl`
 - Base image: nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04
-- PyTorch 2.11 (cu130) + cuequivariance-ops-torch-cu13 + fused Triton kernels + FlashAttention 2.7.4
+- PyTorch 2.11 (cu130) + cuequivariance-ops-torch-cu13 + fused Triton kernels + FlashAttention 2.7.4 (source build: sm_80, sm_90, sm_100, sm_120)
 - Full / MSA-capable variant: `esmfold2:3.4.1.post1_nv-cuda13_full_weights`
 - Runtime: `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` (baked weights; no Hub access required)
 
 ## GPU
 
-NVIDIA GPU with CUDA 13 driver (580+) and plenty of VRAM (typically 40–80 GB).
+NVIDIA GPU with CUDA 13 driver (580+) and plenty of VRAM (typically 40–80 GB). FlashAttention is compiled for sm_80, sm_90, sm_100, and sm_120 (Blackwell, including RTX PRO 6000).
 
 ```bash
 docker run --gpus all --rm \

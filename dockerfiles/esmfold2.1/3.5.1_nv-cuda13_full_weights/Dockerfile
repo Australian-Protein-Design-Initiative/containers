@@ -1,0 +1,360 @@
+# syntax=docker/dockerfile:1.4
+# Build like:
+#   just build esmfold2.1/3.5.1_nv-cuda13_full_weights
+#   docker buildx build -t esmfold2.1:3.5.1_nv-cuda13_full_weights -f Dockerfile .
+# Skip weight download (~26 GB model + CCD pickle):
+#   just build esmfold2.1/3.5.1_nv-cuda13_full_weights --variant no-weights
+#
+# ESM 3.5.1 (0e49787c701f63416d39b0007a2ee4269e740620) with CUDA 13 / PyTorch 2.11 cu130, linux/amd64. EvolutionaryScale's flash_attn wheel has no sm_120 SASS or PTX, so 2.7.4.post1 is built from source. FORCE_BUILD stops setup.py downloading a prebuilt sm_80/sm_90 wheel. 2.7.4.post1 ignores the 86 token.
+# Bakes in biohub/ESMFold2.1 (full / MSA-capable, self-contained checkpoint (~26 GB)). ESMC is bundled in the checkpoint.
+# Sibling image: esmfold2.1:3.5.1_nv-cuda13_fast_weights
+# ccd.pkl is fetched from biohub/ESMFold2 (~0.4 GB; not shipped with ESMFold2.1).
+
+ARG GIT_REPO=https://github.com/Biohub/esm.git
+ARG GIT_REF=v3.5.1
+ARG DOWNLOAD_WEIGHTS=true
+ARG BASE_IMAGE=nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04
+
+FROM ${BASE_IMAGE}
+
+ARG GIT_REPO
+ARG GIT_REF
+ARG DOWNLOAD_WEIGHTS
+
+LABEL org.opencontainers.image.source=https://github.com/Australian-Protein-Design-Initiative/containers
+LABEL org.opencontainers.image.url="${GIT_REPO}"
+LABEL org.opencontainers.image.documentation="https://github.com/Biohub/esm/tree/v3.5.1#esmfold2"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.revision="${GIT_REF}"
+LABEL org.opencontainers.image.version="3.5.1"
+LABEL org.opencontainers.image.base.name="docker.io/nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04"
+LABEL org.opencontainers.image.base.digest="sha256:5a2d3b02eb7412847d051d0f2b0f0a5031057a0172d9ca78743cc41cfc5d037f"
+LABEL org.australian-protein-design-initiative.image.platforms="linux/amd64"
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH="/opt/venv/bin:${PATH}" \
+    CUDA_HOME=/usr/local/cuda \
+    HF_HOME=/weights/huggingface \
+    HUGGINGFACE_HUB_CACHE=/weights/huggingface/hub \
+    HF_HUB_ENABLE_HF_TRANSFER=1 \
+    HF_XET_HIGH_PERFORMANCE=1 \
+    ESMCFOLD_CCD_PATH=/weights/esmfold2.1/ccd.pkl \
+    NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      curl \
+      git \
+      python3 \
+      python3-dev \
+      python3-venv \
+      build-essential \
+      pkg-config \
+      libxrender1 \
+      libxext6 \
+      libsm6 \
+      libglib2.0-0 \
+      libgomp1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && ln -sf /usr/bin/python3 /usr/bin/python \
+    && python3 -c 'import sys; assert sys.version_info >= (3, 12), sys.version'
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    curl -LsSf https://astral.sh/uv/install.sh | sh \
+    && . "$HOME/.local/bin/env" \
+    && uv venv --python /usr/bin/python3 --no-python-downloads "${VIRTUAL_ENV}"
+
+WORKDIR /app
+
+RUN git clone --depth 1 --branch "${GIT_REF}" "${GIT_REPO}" .
+
+# PyTorch 2.11 CUDA 13 wheels (esm 3.5.1 requires torch>=2.11 and pins triton==3.6
+# on x86_64). The fused / cueq extras were removed in 3.4.2; a plain install
+# provides the Triton fused backend. cuequivariance is no longer a dependency.
+# EvolutionaryScale's sm80-90 flash_attn wheel has no sm_120 SASS or PTX, so it
+# crashes on Blackwell. Build 2.7.4.post1 from source for sm_80/90/100/120.
+# FORCE_BUILD stops setup.py downloading a prebuilt sm_80/sm_90 wheel.
+# 2.7.4.post1 ignores the 86 token (no separate sm_86 gencode).
+ENV TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0;10.0;12.0+PTX" \
+    FLASH_ATTN_CUDA_ARCHS="80;86;90;100;120" \
+    FLASH_ATTENTION_FORCE_BUILD=TRUE \
+    MAX_JOBS=8
+
+RUN --mount=type=cache,target=/root/.cache/pip \
+    --mount=type=cache,target=/root/.cache/uv \
+    . "$HOME/.local/bin/env" \
+    && uv pip install torch==2.11.0 'triton==3.6.0' --index-url https://download.pytorch.org/whl/cu130 \
+    && uv pip install . hf_transfer huggingface_hub ninja packaging wheel psutil \
+    && uv pip install --no-build-isolation --no-binary flash-attn "flash-attn==2.7.4.post1"
+
+RUN mkdir -p /weights/esmfold2.1 /weights/huggingface \
+    && ln -sfn /weights /models
+
+RUN cat > /usr/local/bin/esmfold2 <<'EOF'
+#!/usr/bin/env python
+"""Fold protein sequences with ESMFold2.1."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+from pathlib import Path
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s", stream=sys.stderr)
+log = logging.getLogger("esmfold2")
+
+MODEL_ALIASES = {
+    "fast": "biohub/ESMFold2.1-Fast",
+    "esmfold2.1-fast": "biohub/ESMFold2.1-Fast",
+    "esmfold2-fast": "biohub/ESMFold2.1-Fast",
+    "full": "biohub/ESMFold2.1",
+    "esmfold2.1": "biohub/ESMFold2.1",
+    "esmfold2": "biohub/ESMFold2.1",
+    "biohub/esmfold2.1-fast": "biohub/ESMFold2.1-Fast",
+    "biohub/esmfold2.1": "biohub/ESMFold2.1",
+}
+
+
+def _resolve_model(name: str) -> str:
+    key = name.strip()
+    return MODEL_ALIASES.get(key.lower(), key)
+
+
+def _read_fasta(path: Path) -> list[tuple[str, str]]:
+    from Bio import SeqIO
+
+    records = [(rec.id, str(rec.seq).replace(" ", "").replace("\n", "")) for rec in SeqIO.parse(path, "fasta")]
+    if not records:
+        raise SystemExit(f"no FASTA records in {path}")
+    return records
+
+
+def _write_text(path: str, text: str) -> None:
+    if path == "-":
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+        return
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text)
+    log.info("wrote %s", out)
+
+
+def main() -> None:
+    default_model = os.environ.get("ESMFOLD2_DEFAULT_MODEL", "biohub/ESMFold2.1")
+    parser = argparse.ArgumentParser(description="ESMFold2.1 structure prediction")
+    parser.add_argument("fasta", nargs="?", help="FASTA file (one or more protein chains)")
+    parser.add_argument("-s", "--sequence", help="Single amino-acid sequence (chain A)")
+    parser.add_argument("-o", "--output", default="pred.cif", help="Output mmCIF path, or - for stdout")
+    parser.add_argument(
+        "--model",
+        default=default_model,
+        help=f"Hub id or alias (default: {default_model})",
+    )
+    parser.add_argument(
+        "--backend",
+        default="fused",
+        choices=["none", "fused", "fast"],
+        help="Kernel backend (default: fused). fast adds approximate Triton kernels",
+    )
+    parser.add_argument("--num-loops", type=int, default=3)
+    parser.add_argument("--num-sampling-steps", type=int, default=50)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--device", default="cuda")
+    args = parser.parse_args()
+
+    if args.sequence and args.fasta:
+        parser.error("pass either a FASTA file or --sequence, not both")
+    if not args.sequence and not args.fasta:
+        parser.error("a FASTA file or --sequence is required")
+
+    from esm.models.esmfold2 import (
+        ESMFold2InputBuilder,
+        EsmFold2Model,
+        ProteinInput,
+        StructurePredictionInput,
+    )
+
+    if args.sequence:
+        chains = [("A", args.sequence.strip())]
+    else:
+        chains = _read_fasta(Path(args.fasta))
+
+    repo = _resolve_model(args.model)
+    backend = None if args.backend == "none" else args.backend
+    log.info("loading %s on %s (backend=%s)", repo, args.device, backend)
+    model = EsmFold2Model.from_pretrained(repo, device=args.device).eval()
+    model.set_kernel_backend(backend)
+
+    spi = StructurePredictionInput(
+        sequences=[ProteinInput(id=chain_id, sequence=seq) for chain_id, seq in chains]
+    )
+    result = ESMFold2InputBuilder().fold(
+        model,
+        spi,
+        num_loops=args.num_loops,
+        num_sampling_steps=args.num_sampling_steps,
+        num_diffusion_samples=1,
+        seed=args.seed,
+    )
+    log.info(
+        "pLDDT mean: %.3f  pTM: %.3f  ipTM: %.3f",
+        float(result.plddt.mean()),
+        float(result.ptm),
+        float(result.iptm),
+    )
+    _write_text(args.output, result.complex.to_mmcif())
+
+
+if __name__ == "__main__":
+    main()
+EOF
+RUN chmod +x /usr/local/bin/esmfold2 \
+    && ln -sfn esmfold2 /usr/local/bin/esmfold2.1
+
+# Variant-specific metadata and weights come after the shared install so full
+# and fast builds reuse the FlashAttention layer.
+ARG HF_MODEL_REPO=biohub/ESMFold2.1
+ARG HF_MODEL_NAME=ESMFold2.1
+
+LABEL org.opencontainers.image.title="ESMFold2.1 (full)"
+LABEL org.opencontainers.image.description="ESMFold2.1 full/MSA-capable structure prediction (esm 3.5.1) with CUDA 13, fused Triton kernels, FlashAttention, and baked-in biohub/ESMFold2.1 weights"
+LABEL org.opencontainers.image.usage="docker run --gpus all --rm -v \$(pwd):/data -w /data esmfold2.1:3.5.1_nv-cuda13_full_weights esmfold2 -s MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG -o ubq.cif"
+
+ENV ESMFOLD2_DEFAULT_MODEL=biohub/ESMFold2.1
+
+# snapshot_download (not from_pretrained): importing fused Triton kernels needs a GPU.
+COPY <<'PY' /tmp/download_weights.py
+import os
+import shutil
+from pathlib import Path
+
+from huggingface_hub import hf_hub_download, snapshot_download
+
+repo_id = os.environ["HF_MODEL_REPO"]
+print(f"Downloading {repo_id}...")
+path = snapshot_download(repo_id=repo_id)
+print(f"Cached {repo_id} -> {path}")
+
+# ESMFold2.1 checkpoints do not ship ccd.pkl. The shared CCD asset stays on the
+# original biohub/ESMFold2 repo (same file esm.models.esmfold2.conformers fetches).
+ccd = hf_hub_download(repo_id="biohub/ESMFold2", filename="ccd.pkl")
+dest = Path("/weights/esmfold2.1/ccd.pkl")
+dest.parent.mkdir(parents=True, exist_ok=True)
+shutil.copy2(ccd, dest)
+print(f"Copied ccd.pkl -> {dest}")
+print("Weight download complete")
+PY
+
+# Copy only this variant's hub repo out of the shared BuildKit HF cache.
+# A blanket cp of the cache would also bake in other ESMFold checkpoints from
+# earlier builds that share the same mount.
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    set -eux; \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      export HF_HOME=/root/.cache/huggingface \
+             HUGGINGFACE_HUB_CACHE=/root/.cache/huggingface/hub \
+             HF_MODEL_REPO="${HF_MODEL_REPO}" \
+             HF_MODEL_NAME="${HF_MODEL_NAME}"; \
+      python /tmp/download_weights.py; \
+      hub_src="/root/.cache/huggingface/hub/models--biohub--${HF_MODEL_NAME}"; \
+      mkdir -p /weights/huggingface/hub; \
+      rm -rf "/weights/huggingface/hub/models--biohub--${HF_MODEL_NAME}"; \
+      cp -a "${hub_src}" /weights/huggingface/hub/; \
+      snap=$(ls -d /weights/huggingface/hub/models--biohub--${HF_MODEL_NAME}/snapshots/* | head -1); \
+      ln -sfn "${snap}" "/weights/esmfold2.1/${HF_MODEL_NAME}"; \
+      test -s /weights/esmfold2.1/ccd.pkl; \
+      chmod -R a+rX /weights; \
+    else \
+      echo "Skipping weight download (DOWNLOAD_WEIGHTS=${DOWNLOAD_WEIGHTS}); mount weights at /weights or set HF_HOME"; \
+    fi; \
+    rm -f /tmp/download_weights.py
+
+# Offline after bake-in so runtime never phones home.
+# Set after the download RUN so build-time snapshot_download can still reach the Hub.
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1
+
+RUN cat > /README.md <<'EOF'
+# ESMFold2.1 (full)
+
+Protein structure prediction with [ESMFold2.1](https://huggingface.co/biohub/ESMFold2.1)
+from [Biohub/esm](https://github.com/Biohub/esm) 3.5.1.
+
+ESMFold2.1 retrains the confidence head so disordered regions are no longer
+scored with overly high pLDDT. Weights outside that head match the ESMFold2
+release. The architecture and `esm.models.esmfold2` API are unchanged.
+
+## Provenance
+
+- Source: https://github.com/Biohub/esm.git @ v3.5.1 (0e49787c701f63416d39b0007a2ee4269e740620)
+- Weights: `biohub/ESMFold2.1` (full / MSA-capable, self-contained checkpoint (~26 GB)) under `HF_HOME=/weights/huggingface`
+- Also linked at `/weights/esmfold2.1/ESMFold2.1`
+- CCD pickle (from `biohub/ESMFold2`, not shipped with 2.1): `ESMCFOLD_CCD_PATH=/weights/esmfold2.1/ccd.pkl`
+- Base image: nvidia/cuda:13.0.1-cudnn-devel-ubuntu24.04
+- PyTorch 2.11 (cu130) + Triton 3.6 + fused Triton kernels + FlashAttention 2.7.4 (source build: sm_80, sm_90, sm_100, sm_120)
+- Sibling image: `esmfold2.1:3.5.1_nv-cuda13_fast_weights`
+- Runtime: `HF_HUB_OFFLINE=1` / `TRANSFORMERS_OFFLINE=1` (baked weights; no Hub access required)
+
+## GPU
+
+NVIDIA GPU with a CUDA 13 driver (580+) and plenty of VRAM (typically 40–80 GB). FlashAttention is compiled for sm_80, sm_90, sm_100, and sm_120 (Blackwell, including RTX PRO 6000).
+
+```bash
+docker run --gpus all --rm \
+  -v "$(pwd)":/data -w /data \
+  ghcr.io/australian-protein-design-initiative/containers/esmfold2.1:3.5.1_nv-cuda13_full_weights \
+  esmfold2 -s MQIFVKTLTGKTITLEVEPSDTIENVKAKIQDKEGIPPDQQRLIFAGKQLEDGRTLSDYNIQKESTLHLVLRLRGG \
+    -o ubq.cif
+```
+
+```bash
+docker run --gpus all --rm \
+  -v "$(pwd)":/data -w /data \
+  ghcr.io/australian-protein-design-initiative/containers/esmfold2.1:3.5.1_nv-cuda13_full_weights \
+  esmfold2 input.fasta --num-loops 20 --num-sampling-steps 100 -o pred.cif
+```
+
+`esmfold2.1` is the same command as `esmfold2`.
+
+Kernel backends: `--backend fused` (default, bit-exact Triton), `fast` (those plus
+approximate Triton kernels), or `none` (PyTorch). Optional `opt_core` sm_90
+kernels are not installed.
+
+## Python usage
+
+```python
+from esm.models.esmfold2 import ESMFold2InputBuilder, EsmFold2Model, ProteinInput, StructurePredictionInput
+
+model = EsmFold2Model.from_pretrained("biohub/ESMFold2.1", device="cuda").eval()
+model.set_kernel_backend("fused")
+spi = StructurePredictionInput(sequences=[ProteinInput(id="A", sequence="MQIFVKTLTGKT...")])
+result = ESMFold2InputBuilder().fold(model, spi, num_loops=3, num_sampling_steps=50, seed=0)
+open("pred.cif", "w").write(result.complex.to_mmcif())
+```
+
+See the [upstream README](https://github.com/Biohub/esm/tree/v3.5.1#esmfold2) and
+[tutorial](https://github.com/Biohub/esm/blob/v3.5.1/cookbook/tutorials/esmfold2.ipynb).
+
+## Weights not baked in
+
+`just build esmfold2.1/3.5.1_nv-cuda13_full_weights --variant no-weights` skips the download.
+Mount a Hugging Face hub cache at `/weights/huggingface` and `ccd.pkl` at
+`/weights/esmfold2.1/ccd.pkl`. The image sets `HF_HUB_OFFLINE=1`.
+EOF
+
+WORKDIR /data
+
+CMD ["esmfold2", "--help"]

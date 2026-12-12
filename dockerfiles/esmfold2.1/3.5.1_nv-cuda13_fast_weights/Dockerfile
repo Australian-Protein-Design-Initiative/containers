@@ -244,8 +244,14 @@ from pathlib import Path
 from huggingface_hub import hf_hub_download, snapshot_download
 
 repo_id = os.environ["HF_MODEL_REPO"]
-print(f"Downloading {repo_id}...")
-path = snapshot_download(repo_id=repo_id)
+hf_file = os.environ.get("HF_FILE")
+if hf_file:
+    # One shard per build layer: GHCR returns 504 on a single ~27 GB layer push.
+    print(f"Downloading {repo_id}/{hf_file}...")
+    print(hf_hub_download(repo_id=repo_id, filename=hf_file, cache_dir="/weights/huggingface/hub"))
+    raise SystemExit(0)
+print(f"Downloading {repo_id} (remaining small files)...")
+path = snapshot_download(repo_id=repo_id, cache_dir="/weights/huggingface/hub")
 print(f"Cached {repo_id} -> {path}")
 
 # ESMFold2.1 checkpoints do not ship ccd.pkl. The shared CCD asset stays on the
@@ -258,25 +264,63 @@ print(f"Copied ccd.pkl -> {dest}")
 print("Weight download complete")
 PY
 
-# Copy only this variant's hub repo out of the shared BuildKit HF cache.
-# A blanket cp of the cache would also bake in other ESMFold checkpoints from
-# earlier builds that share the same mount.
+# Download each safetensors shard in its own layer (~4 GB each). A single ~27 GB
+# layer fails to push to GHCR with 504 Gateway Timeout.
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      mkdir -p /weights/huggingface/hub; \
+      HF_HOME=/root/.cache/huggingface HF_FILE=model-00001-of-00006.safetensors python /tmp/download_weights.py; \
+    fi
+
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      mkdir -p /weights/huggingface/hub; \
+      HF_HOME=/root/.cache/huggingface HF_FILE=model-00002-of-00006.safetensors python /tmp/download_weights.py; \
+    fi
+
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      mkdir -p /weights/huggingface/hub; \
+      HF_HOME=/root/.cache/huggingface HF_FILE=model-00003-of-00006.safetensors python /tmp/download_weights.py; \
+    fi
+
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      mkdir -p /weights/huggingface/hub; \
+      HF_HOME=/root/.cache/huggingface HF_FILE=model-00004-of-00006.safetensors python /tmp/download_weights.py; \
+    fi
+
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      mkdir -p /weights/huggingface/hub; \
+      HF_HOME=/root/.cache/huggingface HF_FILE=model-00005-of-00006.safetensors python /tmp/download_weights.py; \
+    fi
+
+RUN --mount=type=cache,target=/root/.cache/huggingface \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
+      mkdir -p /weights/huggingface/hub; \
+      HF_HOME=/root/.cache/huggingface HF_FILE=model-00006-of-00006.safetensors python /tmp/download_weights.py; \
+    fi
+
+# Final layer: remaining small files, ccd.pkl and checks. Downloads write straight
+# into /weights/huggingface/hub (not via the BuildKit cache mount), so the
+# blob/snapshot symlinks are valid in the image.
+# The cache mount only holds HF_HOME (xet chunk cache) to speed up rebuilds.
 RUN --mount=type=cache,target=/root/.cache/huggingface \
     set -eux; \
     if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then \
       export HF_HOME=/root/.cache/huggingface \
-             HUGGINGFACE_HUB_CACHE=/root/.cache/huggingface/hub \
              HF_MODEL_REPO="${HF_MODEL_REPO}" \
              HF_MODEL_NAME="${HF_MODEL_NAME}"; \
-      python /tmp/download_weights.py; \
-      hub_src="/root/.cache/huggingface/hub/models--biohub--${HF_MODEL_NAME}"; \
       mkdir -p /weights/huggingface/hub; \
-      rm -rf "/weights/huggingface/hub/models--biohub--${HF_MODEL_NAME}"; \
-      cp -a "${hub_src}" /weights/huggingface/hub/; \
+      python /tmp/download_weights.py; \
       snap=$(ls -d /weights/huggingface/hub/models--biohub--${HF_MODEL_NAME}/snapshots/* | head -1); \
       ln -sfn "${snap}" "/weights/esmfold2.1/${HF_MODEL_NAME}"; \
       test -s /weights/esmfold2.1/ccd.pkl; \
-      chmod -R a+rX /weights; \
+      n=$(ls "${snap}"/model-*.safetensors | wc -l); test "$n" -eq 6; \
+      for f in "${snap}"/model-*.safetensors; do test -s "$f"; done; \
+      test "$(du -sLb "${snap}" | cut -f1)" -gt 5000000000; \
+      find /weights -not -type l ! -perm -o+r -exec chmod a+rX {} +; \
     else \
       echo "Skipping weight download (DOWNLOAD_WEIGHTS=${DOWNLOAD_WEIGHTS}); mount weights at /weights or set HF_HOME"; \
     fi; \

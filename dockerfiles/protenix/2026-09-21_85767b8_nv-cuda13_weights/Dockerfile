@@ -174,8 +174,12 @@ while read -r url; do
   else
     [ "${match}" = "yes" ] || continue
   fi
-  mkdir -p "$(dirname "${PROTENIX_ROOT_DIR}/${relpath}")"
+  dir="$(dirname "${PROTENIX_ROOT_DIR}/${relpath}")"
+  mkdir -p "${dir}"
   cp "/root/.cache/protenix/${relpath}" "${PROTENIX_ROOT_DIR}/${relpath}"
+  # Set the mode here, not with one `chmod -R /weights` at the end: a recursive chmod
+  # after the last staging step copies every weight up into one more 26 GB layer.
+  chmod a+rX "${dir}" "${PROTENIX_ROOT_DIR}/${relpath}"
 done
 EOF
 
@@ -189,7 +193,8 @@ RUN --mount=type=cache,target=/root/.cache/protenix \
     stage-protenix-weights '^esm2_t36_3B_UR50D(_ism)?\.pt$' exclude
 
 RUN set -eux; \
-    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then chmod -R a+rX /weights; else chmod a+rwx "${PROTENIX_ROOT_DIR}"; fi; \
+    chmod a+rX /weights; \
+    if [ "${DOWNLOAD_WEIGHTS}" != "true" ]; then chmod a+rwx "${PROTENIX_ROOT_DIR}"; fi; \
     ln -sfn /weights /models
 
 RUN cat > /README.md <<'EOF'

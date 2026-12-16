@@ -37,6 +37,13 @@ LABEL org.opencontainers.image.base.digest="sha256:281c5745f657873d78e5531fc5ba8
 LABEL org.opencontainers.image.usage="docker run --gpus all --rm -v \$(pwd):/data -w /data openfold3:0.5.0_nv-cuda12_weights run_openfold predict --query-json query.json --output-dir /data/output"
 LABEL org.australian-protein-design-initiative.image.platforms="linux/amd64"
 
+# TORCH_CUDA_ARCH_LIST covers Blackwell: 10.0 is B200/B300 (GB100) and 12.0 is the
+# RTX PRO 6000 / RTX 5090 (GB202). Anything that compiles its own kernels from this list -
+# DeepSpeed here - otherwise produces no kernel image for those cards and dies at the first
+# op. The conda-forge pytorch in the pixi cuda12 environment ships its own fat binary, which
+# is what masked this until a Blackwell card reached a DeepSpeed op. 12.1 (GB10) is
+# deliberately absent: it needs CUDA 13, and this environment is CUDA 12.9 - the arm64
+# sibling 0.5.0_nv-cuda13_arm64_weights is the CUDA 13 build that carries it.
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -44,7 +51,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
     PATH="/root/.pixi/bin:${PATH}" \
     KMP_AFFINITY=none \
-    TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0" \
+    TORCH_CUDA_ARCH_LIST="8.0;8.6;9.0;10.0;12.0" \
     OPENFOLD_CACHE=/models/openfold3 \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility

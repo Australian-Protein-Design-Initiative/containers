@@ -111,6 +111,10 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 RUN git clone --depth 1 -b v3.5.1 https://github.com/NVIDIA/cutlass.git /opt/cutlass
 
+# wget carries a timeout and retries here, which the CUDA 12 siblings do not: the volces.com
+# checkpoint host stalls mid-transfer often enough to matter, and a bare `wget -q` has no
+# timeout, so the build hangs indefinitely rather than retrying. --continue resumes a partial
+# file across retries instead of restarting it.
 # Protenix expects checkpoints under ${PROTENIX_ROOT_DIR}/checkpoint and data caches under
 # ${PROTENIX_ROOT_DIR}/common (configs/configs_inference.py, configs/configs_data.py).
 # URLs come from protenix.web_service.dependency_url; downloads keep the CDN path layout
@@ -126,8 +130,8 @@ RUN --mount=type=cache,target=/root/.cache/protenix \
         dest="${PROTENIX_ROOT_DIR}/${relpath}"; \
         mkdir -p "$(dirname "${cache}")" "$(dirname "${dest}")"; \
         if [ ! -s "${cache}" ]; then \
-          if ! wget -q -O "${cache}" "${url}"; then \
-            if [ "$(basename "${url}")" = "protenix-v2.pt" ] && wget -q -O "${cache}" "${PROTENIX_V2_WEIGHT_URL}"; then \
+          if ! wget -q --tries=20 --retry-connrefused --timeout=60 --continue -O "${cache}" "${url}"; then \
+            if [ "$(basename "${url}")" = "protenix-v2.pt" ] && wget -q --tries=20 --retry-connrefused --timeout=60 --continue -O "${cache}" "${PROTENIX_V2_WEIGHT_URL}"; then \
               :; \
             else \
               rm -f "${cache}"; echo "Failed to download ${url}" >&2; exit 8; \

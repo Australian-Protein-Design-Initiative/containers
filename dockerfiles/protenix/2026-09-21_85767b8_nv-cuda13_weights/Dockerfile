@@ -120,7 +120,8 @@ RUN git clone --depth 1 -b v3.5.1 https://github.com/NVIDIA/cutlass.git /opt/cut
 # Protenix expects checkpoints under ${PROTENIX_ROOT_DIR}/checkpoint and data caches under
 # ${PROTENIX_ROOT_DIR}/common (configs/configs_inference.py, configs/configs_data.py).
 # URLs come from protenix.web_service.dependency_url; downloads keep the CDN path layout
-# (checkpoint/*, common/*), use a build cache mount, then are copied into the image layer.
+# (checkpoint/*, common/*) and land in a build cache mount; the staging steps below
+# copy them into the image.
 RUN --mount=type=cache,target=/root/.cache/protenix \
     set -euxo pipefail; \
     mkdir -p "${PROTENIX_ROOT_DIR}"; \
@@ -143,13 +144,52 @@ RUN --mount=type=cache,target=/root/.cache/protenix \
         if [ "$(basename "${url}")" = "protenix-v2.pt" ]; then \
           echo "${PROTENIX_V2_SHA256}  ${cache}" | sha256sum -c - || { rm -f "${cache}"; exit 9; }; \
         fi; \
-        cp "${cache}" "${dest}"; \
       done; \
-      chmod -R a+rX /weights; \
     else \
       echo "Skipping Protenix weight download (DOWNLOAD_WEIGHTS=${DOWNLOAD_WEIGHTS})"; \
-      chmod a+rwx "${PROTENIX_ROOT_DIR}"; \
-    fi; \
+    fi
+
+# The weights are copied into the image in several steps rather than one. As a single
+# ~26 GB layer the blob upload to ghcr.io never commits: both `docker buildx --push` and
+# a plain `docker push` transferred the whole layer and then restarted it from zero,
+# twice each, while a 7 GB layer in the sibling chai-1 image pushes first time. The two
+# ESM checkpoints are ~11 GB each and dominate, so they get a layer apiece.
+RUN cat >/usr/local/bin/stage-protenix-weights <<'EOF' && chmod +x /usr/local/bin/stage-protenix-weights
+#!/bin/bash
+# Copy downloaded Protenix weights from the build cache into the image. $1 is an
+# extended regex matched against each file's basename; pass "exclude" as $2 to invert it.
+set -euo pipefail
+[ "${DOWNLOAD_WEIGHTS}" = "true" ] || exit 0
+python -c 'from protenix.web_service.dependency_url import URL; [print(u) for u in URL.values()]' |
+while read -r url; do
+  relpath="${url#*://}"; relpath="${relpath#*/}"
+  if basename "${relpath}" | grep -Eq "$1"; then
+    match=yes
+  else
+    match=no
+  fi
+  # `grep -q && continue` as the last statement of a branch trips `set -e`, hence the flag.
+  if [ "${2:-include}" = "exclude" ]; then
+    [ "${match}" = "no" ] || continue
+  else
+    [ "${match}" = "yes" ] || continue
+  fi
+  mkdir -p "$(dirname "${PROTENIX_ROOT_DIR}/${relpath}")"
+  cp "/root/.cache/protenix/${relpath}" "${PROTENIX_ROOT_DIR}/${relpath}"
+done
+EOF
+
+RUN --mount=type=cache,target=/root/.cache/protenix \
+    stage-protenix-weights '^esm2_t36_3B_UR50D\.pt$'
+
+RUN --mount=type=cache,target=/root/.cache/protenix \
+    stage-protenix-weights '^esm2_t36_3B_UR50D_ism\.pt$'
+
+RUN --mount=type=cache,target=/root/.cache/protenix \
+    stage-protenix-weights '^esm2_t36_3B_UR50D(_ism)?\.pt$' exclude
+
+RUN set -eux; \
+    if [ "${DOWNLOAD_WEIGHTS}" = "true" ]; then chmod -R a+rX /weights; else chmod a+rwx "${PROTENIX_ROOT_DIR}"; fi; \
     ln -sfn /weights /models
 
 RUN cat > /README.md <<'EOF'

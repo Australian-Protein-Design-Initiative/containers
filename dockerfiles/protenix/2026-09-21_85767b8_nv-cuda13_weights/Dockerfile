@@ -111,10 +111,12 @@ RUN --mount=type=cache,target=/root/.cache/pip \
 
 RUN git clone --depth 1 -b v3.5.1 https://github.com/NVIDIA/cutlass.git /opt/cutlass
 
-# wget carries a timeout and retries here, which the CUDA 12 siblings do not: the volces.com
-# checkpoint host stalls mid-transfer often enough to matter, and a bare `wget -q` has no
-# timeout, so the build hangs indefinitely rather than retrying. --continue resumes a partial
-# file across retries instead of restarting it.
+# curl with a stall guard here, where the CUDA 12 siblings use a bare `wget -q`: the
+# volces.com checkpoint host regularly accepts the connection and then trickles nothing,
+# and wget's --timeout does not recover from that (observed: zero bytes for 20+ minutes
+# with --tries=20 --timeout=60). --speed-limit/--speed-time aborts a transfer that drops
+# below 10 kB/s for 60 s so --retry can start a fresh connection, and -C - resumes the
+# partial file rather than restarting it.
 # Protenix expects checkpoints under ${PROTENIX_ROOT_DIR}/checkpoint and data caches under
 # ${PROTENIX_ROOT_DIR}/common (configs/configs_inference.py, configs/configs_data.py).
 # URLs come from protenix.web_service.dependency_url; downloads keep the CDN path layout
@@ -130,8 +132,8 @@ RUN --mount=type=cache,target=/root/.cache/protenix \
         dest="${PROTENIX_ROOT_DIR}/${relpath}"; \
         mkdir -p "$(dirname "${cache}")" "$(dirname "${dest}")"; \
         if [ ! -s "${cache}" ]; then \
-          if ! wget -q --tries=20 --retry-connrefused --timeout=60 --continue -O "${cache}" "${url}"; then \
-            if [ "$(basename "${url}")" = "protenix-v2.pt" ] && wget -q --tries=20 --retry-connrefused --timeout=60 --continue -O "${cache}" "${PROTENIX_V2_WEIGHT_URL}"; then \
+          if ! curl -fsSL --retry 20 --retry-delay 5 --retry-all-errors --connect-timeout 30 --speed-limit 10240 --speed-time 60 -C - -o "${cache}" "${url}"; then \
+            if [ "$(basename "${url}")" = "protenix-v2.pt" ] && curl -fsSL --retry 20 --retry-delay 5 --retry-all-errors --connect-timeout 30 --speed-limit 10240 --speed-time 60 -C - -o "${cache}" "${PROTENIX_V2_WEIGHT_URL}"; then \
               :; \
             else \
               rm -f "${cache}"; echo "Failed to download ${url}" >&2; exit 8; \
